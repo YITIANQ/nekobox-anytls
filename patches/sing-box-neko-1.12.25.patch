@@ -1,0 +1,425 @@
+diff --git a/box.go b/box.go
+index 8a38f6ae..e5982bd8 100644
+--- a/box.go
++++ b/box.go
+@@ -50,6 +50,7 @@ type Box struct {
+ 	dnsRouter       *dns.Router
+ 	connection      *route.ConnectionManager
+ 	router          *route.Router
++	v2rayServer     adapter.V2RayServer
+ 	internalService []adapter.LifecycleService
+ 	done            chan struct{}
+ }
+diff --git a/box_neko.go b/box_neko.go
+new file mode 100644
+index 00000000..92c4f6d4
+--- /dev/null
++++ b/box_neko.go
+@@ -0,0 +1,28 @@
++package box
++
++import (
++	"io"
++	"reflect"
++	"unsafe"
++
++	"github.com/sagernet/sing-box/adapter"
++)
++
++// SetLogWritter used in nekoray, change log writer without providing platform interface
++func (s *Box) SetLogWritter(w io.Writer) {
++	writer_ := reflect.Indirect(reflect.ValueOf(s.logFactory)).FieldByName("writer")
++	writer_ = reflect.NewAt(writer_.Type(), unsafe.Pointer(writer_.UnsafeAddr())).Elem()
++	writer_.Set(reflect.ValueOf(w))
++}
++
++func (s *Box) SetV2RayStats(vs adapter.V2RayServer) {
++	s.v2rayServer = vs
++	if vs != nil && vs.StatsService() != nil && s.router != nil {
++		s.router.AppendTracker(vs.StatsService())
++	}
++}
++
++func (s *Box) V2RayStats() adapter.V2RayServer {
++	return s.v2rayServer
++}
++
+diff --git a/boxapi/go_http.go b/boxapi/go_http.go
+new file mode 100644
+index 00000000..58a97bef
+--- /dev/null
++++ b/boxapi/go_http.go
+@@ -0,0 +1,30 @@
++package boxapi
++
++import (
++	"context"
++	"net"
++	"net/http"
++	"time"
++
++	box "github.com/sagernet/sing-box"
++)
++
++func CreateProxyHttpClient(box *box.Box) *http.Client {
++	transport := &http.Transport{
++		TLSHandshakeTimeout:   time.Second * 3,
++		ResponseHeaderTimeout: time.Second * 3,
++	}
++
++	if box != nil {
++		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++			return DialContext(ctx, box, network, addr)
++		}
++	}
++
++	client := &http.Client{
++		Transport: transport,
++	}
++
++	return client
++}
++
+diff --git a/boxapi/go_net.go b/boxapi/go_net.go
+new file mode 100644
+index 00000000..1b96992b
+--- /dev/null
++++ b/boxapi/go_net.go
+@@ -0,0 +1,28 @@
++package boxapi
++
++import (
++	"context"
++	"net"
++
++	box "github.com/sagernet/sing-box"
++	"github.com/sagernet/sing/common/metadata"
++)
++
++func DialContext(ctx context.Context, box *box.Box, network, addr string) (net.Conn, error) {
++	d := box.Outbound().Default()
++	conn, err := d.DialContext(ctx, network, metadata.ParseSocksaddr(addr))
++	if err != nil {
++		return nil, err
++	}
++	if vs := box.V2RayStats(); vs != nil {
++		if ss, ok := vs.StatsService().(*SbStatsService); ok {
++			conn = ss.RoutedConnectionInternal("", d.Tag(), "", conn, false)
++		}
++	}
++	return conn, nil
++}
++
++func DialUDP(ctx context.Context, box *box.Box) (net.PacketConn, error) {
++	return box.Outbound().Default().ListenPacket(ctx, metadata.Socksaddr{})
++}
++
+diff --git a/boxapi/v2ray_server.go b/boxapi/v2ray_server.go
+new file mode 100644
+index 00000000..95086b6a
+--- /dev/null
++++ b/boxapi/v2ray_server.go
+@@ -0,0 +1,42 @@
++package boxapi
++
++import (
++	"context"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/option"
++)
++
++type SbV2rayServer struct {
++	ss *SbStatsService
++}
++
++func NewSbV2rayServer(options option.V2RayStatsServiceOptions) *SbV2rayServer {
++	return &SbV2rayServer{
++		ss: NewSbStatsService(options),
++	}
++}
++
++func (s *SbV2rayServer) Name() string                          { return "v2ray-api" }
++func (s *SbV2rayServer) Start(stage adapter.StartStage) error { return nil }
++func (s *SbV2rayServer) Close() error                          { return nil }
++func (s *SbV2rayServer) StatsService() adapter.ConnectionTracker {
++	if s.ss == nil {
++		return nil
++	}
++	return s.ss
++}
++
++// NekoRay style API
++
++func (s *SbV2rayServer) QueryStats(name string) int64 {
++	if s.ss == nil {
++		return 0
++	}
++	value, err := s.ss.GetStats(context.TODO(), name, true)
++	if err == nil {
++		return value
++	}
++	return 0
++}
++
+diff --git a/boxapi/v2ray_stats_service.go b/boxapi/v2ray_stats_service.go
+new file mode 100644
+index 00000000..1a8dc847
+--- /dev/null
++++ b/boxapi/v2ray_stats_service.go
+@@ -0,0 +1,149 @@
++package boxapi
++
++import (
++	"context"
++	"net"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/bufio"
++	E "github.com/sagernet/sing/common/exceptions"
++	N "github.com/sagernet/sing/common/network"
++)
++
++var (
++	_ adapter.ConnectionTracker = (*SbStatsService)(nil)
++)
++
++type SbStatsService struct {
++	createdAt time.Time
++	inbounds  map[string]bool
++	outbounds map[string]bool
++	users     map[string]bool
++	access    sync.Mutex
++	counters  map[string]*atomic.Int64
++}
++
++func NewSbStatsService(options option.V2RayStatsServiceOptions) *SbStatsService {
++	if !options.Enabled {
++		return nil
++	}
++	inbounds := make(map[string]bool)
++	outbounds := make(map[string]bool)
++	users := make(map[string]bool)
++	for _, inbound := range options.Inbounds {
++		inbounds[inbound] = true
++	}
++	for _, outbound := range options.Outbounds {
++		outbounds[outbound] = true
++	}
++	for _, user := range options.Users {
++		users[user] = true
++	}
++	return &SbStatsService{
++		createdAt: time.Now(),
++		inbounds:  inbounds,
++		outbounds: outbounds,
++		users:     users,
++		counters:  make(map[string]*atomic.Int64),
++	}
++}
++
++func (s *SbStatsService) RoutedConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) net.Conn {
++	outbound := ""
++	if matchOutbound != nil {
++		outbound = matchOutbound.Tag()
++	}
++	return s.RoutedConnectionInternal(metadata.Inbound, outbound, metadata.User, conn, true)
++}
++
++func (s *SbStatsService) RoutedConnectionInternal(inbound string, outbound string, user string, conn net.Conn, directIn bool) net.Conn {
++	var readCounter []*atomic.Int64
++	var writeCounter []*atomic.Int64
++	countInbound := inbound != "" && s.inbounds[inbound]
++	countOutbound := outbound != "" && s.outbounds[outbound]
++	countUser := user != "" && s.users[user]
++	if !countInbound && !countOutbound && !countUser {
++		return conn
++	}
++	s.access.Lock()
++	if countInbound {
++		readCounter = append(readCounter, s.loadOrCreateCounter("inbound>>>"+inbound+">>>traffic>>>uplink"))
++		writeCounter = append(writeCounter, s.loadOrCreateCounter("inbound>>>"+inbound+">>>traffic>>>downlink"))
++	}
++	if countOutbound {
++		readCounter = append(readCounter, s.loadOrCreateCounter("outbound>>>"+outbound+">>>traffic>>>uplink"))
++		writeCounter = append(writeCounter, s.loadOrCreateCounter("outbound>>>"+outbound+">>>traffic>>>downlink"))
++	}
++	if countUser {
++		readCounter = append(readCounter, s.loadOrCreateCounter("user>>>"+user+">>>traffic>>>uplink"))
++		writeCounter = append(writeCounter, s.loadOrCreateCounter("user>>>"+user+">>>traffic>>>downlink"))
++	}
++	s.access.Unlock()
++	if directIn {
++		conn = bufio.NewInt64CounterConn(conn, readCounter, writeCounter)
++	} else {
++		conn = bufio.NewInt64CounterConn(conn, writeCounter, readCounter)
++	}
++	return conn
++}
++
++func (s *SbStatsService) RoutedPacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, matchedRule adapter.Rule, matchOutbound adapter.Outbound) N.PacketConn {
++	outbound := ""
++	if matchOutbound != nil {
++		outbound = matchOutbound.Tag()
++	}
++	var readCounter []*atomic.Int64
++	var writeCounter []*atomic.Int64
++	countInbound := metadata.Inbound != "" && s.inbounds[metadata.Inbound]
++	countOutbound := outbound != "" && s.outbounds[outbound]
++	countUser := metadata.User != "" && s.users[metadata.User]
++	if !countInbound && !countOutbound && !countUser {
++		return conn
++	}
++	s.access.Lock()
++	if countInbound {
++		readCounter = append(readCounter, s.loadOrCreateCounter("inbound>>>"+metadata.Inbound+">>>traffic>>>uplink"))
++		writeCounter = append(writeCounter, s.loadOrCreateCounter("inbound>>>"+metadata.Inbound+">>>traffic>>>downlink"))
++	}
++	if countOutbound {
++		readCounter = append(readCounter, s.loadOrCreateCounter("outbound>>>"+outbound+">>>traffic>>>uplink"))
++		writeCounter = append(writeCounter, s.loadOrCreateCounter("outbound>>>"+outbound+">>>traffic>>>downlink"))
++	}
++	if countUser {
++		readCounter = append(readCounter, s.loadOrCreateCounter("user>>>"+metadata.User+">>>traffic>>>uplink"))
++		writeCounter = append(writeCounter, s.loadOrCreateCounter("user>>>"+metadata.User+">>>traffic>>>downlink"))
++	}
++	s.access.Unlock()
++	return bufio.NewInt64CounterPacketConn(conn, readCounter, nil, writeCounter, nil)
++}
++
++func (s *SbStatsService) GetStats(ctx context.Context, name string, reset bool) (int64, error) {
++	s.access.Lock()
++	counter, loaded := s.counters[name]
++	s.access.Unlock()
++	if !loaded {
++		return 0, E.New(name, " not found.")
++	}
++	var value int64
++	if reset {
++		value = counter.Swap(0)
++	} else {
++		value = counter.Load()
++	}
++	return value, nil
++}
++
++func (s *SbStatsService) loadOrCreateCounter(name string) *atomic.Int64 {
++	counter, loaded := s.counters[name]
++	if loaded {
++		return counter
++	}
++	counter = &atomic.Int64{}
++	s.counters[name] = counter
++	return counter
++}
++
+diff --git a/boxmain/neko_run.go b/boxmain/neko_run.go
+new file mode 100644
+index 00000000..62f8203d
+--- /dev/null
++++ b/boxmain/neko_run.go
+@@ -0,0 +1,68 @@
++package boxmain
++
++import (
++	"context"
++	"os"
++	"os/signal"
++	"syscall"
++
++	box "github.com/sagernet/sing-box"
++	"github.com/sagernet/sing-box/include"
++	"github.com/sagernet/sing-box/option"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/sing/common/json"
++)
++
++var (
++	nekoCtx      = include.Context(context.Background())
++	disableColor bool
++)
++
++func Create(nekoConfigContent []byte) (*box.Box, context.CancelFunc, error) {
++	options, err := json.UnmarshalExtendedContext[option.Options](nekoCtx, nekoConfigContent)
++	if err != nil {
++		return nil, nil, err
++	}
++	if disableColor {
++		if options.Log == nil {
++			options.Log = &option.LogOptions{}
++		}
++		options.Log.DisableColor = true
++	}
++	ctx, cancel := context.WithCancel(nekoCtx)
++	instance, err := box.New(box.Options{
++		Context: ctx,
++		Options: options,
++	})
++	if err != nil {
++		cancel()
++		return nil, nil, E.Cause(err, "create service")
++	}
++
++	osSignals := make(chan os.Signal, 1)
++	signal.Notify(osSignals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
++	defer func() {
++		signal.Stop(osSignals)
++		close(osSignals)
++	}()
++	go func() {
++		_, loaded := <-osSignals
++		if loaded {
++			cancel()
++		}
++	}()
++	err = instance.Start()
++	if err != nil {
++		cancel()
++		return nil, nil, E.Cause(err, "start service")
++	}
++	return instance, cancel, nil
++}
++
++func SetDisableColor(dc bool) {
++	disableColor = dc
++}
++
++func Main() {
++	// CLI entrypoint fallback when not running in nekobox grpc mode
++}
+diff --git a/nekoutils/callback.go b/nekoutils/callback.go
+new file mode 100644
+index 00000000..faf0a54f
+--- /dev/null
++++ b/nekoutils/callback.go
+@@ -0,0 +1,4 @@
++package nekoutils
++
++var Selector_OnProxySelected func(selectorTag string, tag string)
++
+diff --git a/protocol/group/selector.go b/protocol/group/selector.go
+index 439283bd..83ff1442 100644
+--- a/protocol/group/selector.go
++++ b/protocol/group/selector.go
+@@ -9,6 +9,7 @@ import (
+ 	"github.com/sagernet/sing-box/common/interrupt"
+ 	C "github.com/sagernet/sing-box/constant"
+ 	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/nekoutils"
+ 	"github.com/sagernet/sing-box/option"
+ 	"github.com/sagernet/sing/common"
+ 	E "github.com/sagernet/sing/common/exceptions"
+@@ -135,6 +136,9 @@ func (s *Selector) SelectOutbound(tag string) bool {
+ 		}
+ 	}
+ 	s.interruptGroup.Interrupt(s.interruptExternalConnections)
++	if nekoutils.Selector_OnProxySelected != nil {
++		nekoutils.Selector_OnProxySelected(s.Tag(), tag)
++	}
+ 	return true
+ }
+ 
